@@ -10,3 +10,4 @@ node_modules/
 .npm-cache/
 .pip-cache/
 /jufinallies-*.png
+/.pages-output/

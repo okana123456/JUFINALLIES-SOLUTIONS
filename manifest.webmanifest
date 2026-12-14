@@ -22,7 +22,7 @@
     },
     {
       "src": "assets/jufinallies-icon-512-maskable.png",
-      "sizes": "512x512",
+      "sizes": "576x576",
       "type": "image/png",
       "purpose": "maskable"
     }
