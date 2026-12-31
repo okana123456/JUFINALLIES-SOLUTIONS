@@ -366,7 +366,7 @@ tr:hover{background:rgba(37,99,235,.04)}
 
 <script>
 // ═══ SUPABASE INIT ═══
-const APP_VERSION = 'jufinallies-pages-pwa-v1';
+const APP_VERSION = 'jufinallies-maturity-arrears-v2';
 const SUPABASE_URL = 'https://iemucoenarynzybowciu.supabase.co';
 const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImllbXVjb2VuYXJ5bnp5Ym93Y2l1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODc4MTgyNTUsImV4cCI6MjEwMzM5NDI1NX0.tMRFRXn9aRROrugZ2RsefipgWeArh3tvlL7CcuaG7kU';
 // Added custom storageKey to prevent GoTrue orphaned lock hanging in the browser.
@@ -586,7 +586,8 @@ const fmtLongDate = (d=new Date()) => {
   const dt=parseLocalDate(d);
   return dt ? dt.toLocaleDateString('en-KE',{day:'2-digit',month:'long',year:'numeric'}) : '-';
 };
-const today = () => localISODate();
+const kenyaCalendar=new Intl.DateTimeFormat('en-CA',{timeZone:'Africa/Nairobi',year:'numeric',month:'2-digit',day:'2-digit'});
+const today=()=>kenyaCalendar.format(new Date());
 function isFutureDateValue(value){
   const d=String(value||'').slice(0,10);
   return !!d && d > today();
@@ -647,7 +648,7 @@ function isCollectibleSchedule(schedule){
 }
 
 function isCurrentSchedule(schedule){
-  return String(schedule?.status||'').toLowerCase()!=='restructured';
+  return !['restructured','cancelled','waived'].includes(String(schedule?.status||'').toLowerCase());
 }
 
 function currentScheduleInterestRatio(schedules,loan){
@@ -1661,7 +1662,6 @@ async function checkAuthSession(){
           showApp();
           // Run background tasks silently
           loadSettings();
-          applyRolloverPenalties();
           return true;
       } catch(e) {}
   }
@@ -1704,7 +1704,7 @@ function showApp(){
   // Never flash a stale unpaid reminder before the database check completes.
   removeServiceBillingOverlay();
   loadServiceBillingStatus({ silent:true });
-  setTimeout(applyRolloverPenalties,2000);
+  refreshLoanAging();
 }
 
 function buildSidebar() {
@@ -2082,17 +2082,11 @@ function buildDueTodayTable(dailyDueScheds, allLoans, allReps, todayStr){
 async function loadDueByDate(dateStr){
   // Only use active loans so completed/paid loans never appear in due list
   const allLoans = (cachedData.loans || []).filter(l=>l.status==='active');
-  const activeLoanIds = new Set(allLoans.map(l=>l.id));
   const allReps  = cachedData.repayments || [];
 
-  // Fetch schedules for the selected date directly from Supabase
-  const{data:scheds} = await sb('loan_schedules')
-    .select('*')
-    .eq('business_id', currentUser.business_id)
-    .eq('due_date', dateStr);
-
-  // Filter to active loans only — completed loans must never appear in due list
-  const scheds2 = (scheds||[]).filter(s=>activeLoanIds.has(s.loan_id)&&isCurrentSchedule(s));
+  const schedules=await fetchAgingSchedules();
+  if($('#dueDatePicker')?.value!==dateStr)return;
+  const scheds2=collectDues(allLoans,schedules,dateStr);
   const dueAmt  = scheds2.reduce((s,sc)=>s+Number(sc.total_due||0),0);
   const dueLoanIds = new Set(scheds2.map(s=>s.loan_id));
 
@@ -2144,23 +2138,21 @@ async function renderDashboard(){
   if(!currentUser?.business_id) return;
   try{
     const todayFetch=today();
-    const[loansR,schedR,todaySchedR,repR,appsR,clientsR]=await Promise.all([
-      sb('loans').select('*,loan_clients(full_name,phone,id_number,address),loan_applications(loan_products(name))').eq('business_id', currentUser.business_id),
-      sb('loan_schedules').select('*').eq('business_id', currentUser.business_id).limit(50000),
-      sb('loan_schedules').select('*').eq('business_id', currentUser.business_id).eq('due_date', todayFetch),
+    const[loansR,schedules,repR,appsR,clientsR]=await Promise.all([
+      fetchAllBusinessRows('loans','*,loan_clients(full_name,phone,id_number,address),loan_applications(loan_products(name))'),
+      fetchAgingSchedules(),
       sb('loan_repayments').select('*').eq('business_id', currentUser.business_id),
       sb('loan_applications').select('*').eq('business_id', currentUser.business_id),
       sb('loan_clients').select('id,created_at,notes').eq('business_id', currentUser.business_id)
     ]);
-    const allLoans=loansR.data||[];
-    const allScheds=(schedR.data||[]).filter(isCurrentSchedule);
-    const todayScheds=(todaySchedR.data||[]).filter(isCurrentSchedule);
+    const allScheds=schedules.filter(isCurrentSchedule);
+    const allLoans=ageLoans(loansR,allScheds,todayFetch);
     const allReps=repR.data||[];
     const allApps=appsR.data||[];
     const allClients=clientsR.data||[];
     cachedData={loans:allLoans,schedules:allScheds,repayments:allReps,applications:allApps,clients:allClients};
     const f = appFilters.dashboard;
-    const todayStr = today();
+    const todayStr=todayFetch;
 
     // Dynamically filter EVERYTHING based on the date picker
     const filteredDisbursed = filterByDate(allLoans.filter(l=>l.disbursement_date), 'disbursement_date', f);
@@ -2180,8 +2172,7 @@ async function renderDashboard(){
 
     // ── DAILY COLLECTION (schedules due TODAY vs payments received TODAY) ──
     // Filter to active loans only before any KPI calculation
-    const dailyDueScheds = (todayScheds.length ? todayScheds : allScheds.filter(s=>s.due_date===todayStr))
-      .filter(s=>activeLoanIdSet.has(s.loan_id));
+    const dailyDueScheds=collectDues(allLoans,allScheds,todayStr);
     const dailyDueAmt    = dailyDueScheds.reduce((s,sc)=>s+Number(sc.total_due||0),0);
     // Schedule allocations measure payment against today's dues. All receipts
     // received today are shown separately so arrears and advance payments do not inflate this KPI.
@@ -2214,7 +2205,7 @@ async function renderDashboard(){
     const outstanding=active.reduce((s,l)=>s+Number(l.outstanding_balance||0),0);
     const principalOutstanding=active.reduce((s,l)=>s+splitLoanBalanceAmount(l,l.outstanding_balance).principal,0);
     const interestOutstanding=active.reduce((s,l)=>s+splitLoanBalanceAmount(l,l.outstanding_balance).interest,0);
-    const overdue=active.filter(l=>l.overdue_days>0);
+    const overdue=active.filter(l=>l.arrears_amount>0);
     const par30=active.filter(l=>l.overdue_days>30);
     const npl=active.filter(l=>l.overdue_days>180);
     const par30val=par30.reduce((s,l)=>s+Number(l.outstanding_balance||0),0);
@@ -2224,25 +2215,7 @@ async function renderDashboard(){
     const disbPeriod = filteredDisbursed.reduce((s,l)=>s+Number(l.principal_amount||0),0);
     const loanCountPeriod = filteredDisbursed.length;
 
-    // Arrears collected — include ANY active loan that:
-    // 1. Currently has overdue_days > 0 or arrears_amount > 0, OR
-    // 2. Has any past-due schedule that is partial/overdue/pending with unpaid balance
-    // This ensures payments on arrears loans count even after partial payment reduces overdue_days
-    const arrearsActiveLoanIdSet = new Set(allLoans.filter(l=>l.status==='active'&&Number(l.outstanding_balance||0)>0.01).map(l=>l.id));
-    const currentlyOverdueIds = new Set(
-      allLoans.filter(l=>l.status==='active'&&Number(l.outstanding_balance||0)>0.01&&(l.overdue_days>0||l.arrears_amount>0)).map(l=>l.id)
-    );
-    const hasOverdueSchedule = new Set(
-      (allScheds||[])
-        .filter(s=>
-          arrearsActiveLoanIdSet.has(s.loan_id) &&
-          s.due_date < todayStr &&
-          Number(s.total_due||0) > Number(s.total_paid||0) &&
-          isCollectibleSchedule(s)
-        )
-        .map(s=>s.loan_id)
-    );
-    const arrearsLoanIds = new Set([...currentlyOverdueIds, ...hasOverdueSchedule]);
+    const arrearsLoanIds=new Set(overdue.map(l=>l.id));
     // Arrears collected — any payment made strictly AFTER a schedule's due date for that loan
     const arrearsReps = filteredReps.filter(r => {
       const payDate = r.payment_date || (r.created_at ? r.created_at.slice(0,10) : todayStr);
@@ -2774,7 +2747,8 @@ async function saveClient(){
 async function viewClient(id){
   try{
     const{data:c}=await sb('loan_clients').select('*').eq('id',id).single();
-    const{data:cLoans}=await sb('loans').select('*').eq('client_id',id);
+    const{data:clientLoans}=await sb('loans').select('*').eq('client_id',id);
+    const cLoans=ageLoans(clientLoans||[],clientLoans?.length?await fetchAgingSchedules():[],today());
     if(!c)return toast('Client not found','error');
     let clientChargeProfileHtml='';
     try{
@@ -2851,7 +2825,7 @@ async function viewClient(id){
           <td>${fmtMoney(l.weekly_installment)}</td>
           <td><strong style="color:${l.outstanding_balance>0?'var(--accent-yellow)':'var(--accent-green)'}">${fmtMoney(l.outstanding_balance)}</strong></td>
           <td style="white-space:nowrap;font-size:12px">${fmtDate(l.maturity_date)}</td>
-          <td>${statusBadge(l.status)}${l.overdue_days>0?` <span class="badge badge-red" style="font-size:10px">${l.overdue_days}d</span>`:''}</td>
+          <td>${statusBadge(l.status)}${l.arrears_amount>0?` <span class="badge badge-red" style="font-size:10px">${l.overdue_days?l.overdue_days+'d':'In arrears'}</span>`:''}</td>
           <td style="white-space:nowrap">
             <button class="btn btn-outline btn-sm" onclick="closeModal();viewLoan('${l.id}')">View</button>
             ${hasRole('admin','branch_manager')?`<button class="btn btn-outline btn-sm" style="border-color:var(--accent-yellow);color:var(--accent-yellow)" onclick="closeModal();openEditLoanModal('${l.id}')">Edit</button>`:''}
@@ -4181,10 +4155,8 @@ async function disburseApprovedApplication(options){
         toast("Loan created, but schedule generation had an issue.", 'warning');
     }
 
-    const overdueSchedules=schedules.filter(s=>s.due_date<today()&&Number(s.total_paid||0)<Number(s.total_due||0));
-    const openingArrears=Number(overdueSchedules.reduce((sum,s)=>sum+Math.max(0,Number(s.total_due||0)-Number(s.total_paid||0)),0).toFixed(2));
-    const oldestOverdue=overdueSchedules.map(s=>s.due_date).sort()[0]||'';
-    const openingOverdueDays=oldestOverdue?Math.max(0,Math.floor((parseLocalDate(today())-parseLocalDate(oldestOverdue))/86400000)):0;
+    const opening=loanAging(loan,schedules,today());
+    const openingArrears=opening.arrears_amount,openingOverdueDays=opening.overdue_days;
     if(!sErr&&(openingArrears>0||historicalOnboarding)){
       await sb('loans').update({arrears_amount:openingArrears,overdue_days:openingOverdueDays}).eq('id',loan.id).eq('business_id',currentUser?.business_id);
       loan.arrears_amount=openingArrears;loan.overdue_days=openingOverdueDays;
@@ -4232,7 +4204,7 @@ let loanPage=1;
 async function renderLoans(page=1){
   loanPage=page;const main=$('#mainContent');
   try{
-    const{data:loans}=await sb('loans').select('*,loan_clients(full_name,phone,id_number)').eq('business_id', currentUser.business_id).order('created_at',{ascending:false});
+    const [loans,schedules]=await Promise.all([fetchAllBusinessRows('loans','*,loan_clients(full_name,phone,id_number)'),fetchAgingSchedules()]);
 
     const {data:staffData}=await sb('loan_staff').select('id,name').eq('business_id', currentUser.business_id);
     window._staffMap = {};
@@ -4242,7 +4214,8 @@ async function renderLoans(page=1){
     const isOnlyOfficer = hasRole('loan_officer') && !hasRole('admin','branch_manager');
     if (isOnlyOfficer) finalLoans = finalLoans.filter(l => l.loan_officer_id === currentUser.id);
 
-    cachedData.loans = finalLoans;
+    finalLoans=ageLoans(finalLoans,schedules,today()).sort((a,b)=>String(b.created_at).localeCompare(String(a.created_at)));
+    cachedData.loans=finalLoans;
     const openActiveLoans = finalLoans.filter(l=>l.status==='active'&&Number(l.outstanding_balance||0)>0.01);
     main.innerHTML=`
       <div class="page-header"><h1>Active Loans</h1></div>
@@ -4285,7 +4258,7 @@ function showAllLoans(show){
 
 function renderLoanRows(loans){
   return loans.map(l=>{
-    const rowColor=l.overdue_days>30?'border-left:3px solid var(--accent-red)':l.overdue_days>0?'border-left:3px solid var(--accent-orange)':l.status==='active'?'border-left:3px solid var(--accent-green)':'';
+    const rowColor=l.overdue_days>30?'border-left:3px solid var(--accent-red)':l.arrears_amount>0?'border-left:3px solid var(--accent-orange)':l.status==='active'?'border-left:3px solid var(--accent-green)':'';
     const menuId=`loanActions_${String(l.id).replace(/[^a-zA-Z0-9_-]/g,'')}`;
     const canPay=Number(l.outstanding_balance)>0&&hasRole('admin','branch_manager','cashier');
     const canRestructure=l.status==='active'&&Number(l.outstanding_balance)>0.01&&hasRole('admin','branch_manager');
@@ -4297,7 +4270,7 @@ function renderLoanRows(loans){
       <td><span class="badge badge-gray" style="text-transform:capitalize">${window._staffMap?.[l.loan_officer_id]||'Unassigned'}</span></td>
       <td>${l.loan_type==='repeat_loan'?'<span class="badge badge-purple">Repeat</span>':'<span class="badge badge-blue">New</span>'}</td>
       <td>${fmtMoney(l.principal_amount)}</td><td>${fmtMoney(l.outstanding_balance)}</td>
-      <td>${fmtMoney(l.weekly_installment)}</td><td>${l.overdue_days>0?`<span class="badge badge-red">${l.overdue_days}d</span>`:'-'}</td>
+      <td>${fmtMoney(l.weekly_installment)}</td><td>${l.arrears_amount>0?`<span class="badge badge-red">${l.overdue_days?l.overdue_days+'d':'Matured today'}</span>`:'-'}</td>
       <td>${statusBadge(l.status)}</td>
       <td><div class="row-action-menu" id="${menuId}">
           <button class="row-action-toggle" type="button" aria-label="Loan actions" onclick="toggleRowActionMenu('${menuId}',event)">...</button>
@@ -4350,10 +4323,13 @@ async function viewLoan(id){
   const{data:payments}=await sb('loan_repayments').select('*').eq('loan_id',id).order('payment_date',{ascending:true}).order('created_at',{ascending:true});
   const{data:loanPenalties}=await sb('loan_penalties').select('*').eq('loan_id',id).order('date_charged',{ascending:true});
   if(!loan)return toast('Loan not found','error');
+  markLegacyRollovers(schedules||[],loanPenalties||[]);
+  Object.assign(loan,loanAging(loan,schedules||[],today()));
+  const overdueIds=new Set(loan._scheds.map(s=>s.id));
   const canPay = hasRole('admin','branch_manager','cashier');
   openModal(`
     <h2>Loan ${loan.loan_no}</h2>
-    <div style="display:flex;gap:8px;margin-bottom:8px">${statusBadge(loan.status)} ${loan.overdue_days>0?`<span class="badge badge-red">${loan.overdue_days} days overdue</span>`:''}</div>
+    <div style="display:flex;gap:8px;margin-bottom:8px">${statusBadge(loan.status)} ${loan.arrears_amount>0?`<span class="badge badge-red">Arrears: ${fmtMoney(loan.arrears_amount)} · ${loan.overdue_days?loan.overdue_days+' days overdue':'Matured today'}</span>`:''}</div>
     <div style="font-size:13px;margin-bottom:12px;color:var(--text-secondary)">👤 <strong style="color:var(--text)">${loan.loan_clients?.full_name||'-'}</strong> &nbsp; ID: ${loan.loan_clients?.id_number||'-'} &nbsp; Phone: ${loan.loan_clients?.phone||'-'}</div>
     <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;font-size:13px;margin-bottom:16px">
       <div><strong>Principal:</strong> ${fmtMoney(loan.principal_amount)}</div>
@@ -4375,7 +4351,8 @@ async function viewLoan(id){
         const archived=String(s.status||'').toLowerCase()==='restructured';
         const remaining=archived?0:Math.max(0, due-paid);
         const remColor = remaining===0 ? 'var(--accent-green)' : (paid>0 ? 'var(--accent-yellow)' : 'var(--accent-red)');
-        return `<tr style="${archived?'opacity:.62;background:rgba(148,163,184,.06)':''}"><td>${s.installment_no}</td><td>${fmtDate(s.due_date)}</td><td>${fmtMoney(due)}</td><td>${fmtMoney(paid)}</td><td>${archived?'<span style="color:var(--text-secondary)">Moved to new schedule</span>':`<strong style="color:${remColor}">${fmtMoney(remaining)}</strong>`}</td><td>${statusBadge(s.status)}</td></tr>`;
+        const displayStatus=overdueIds.has(s.id)?'overdue':s.status;
+        return `<tr style="${archived?'opacity:.62;background:rgba(148,163,184,.06)':''}"><td>${s.installment_no}</td><td>${fmtDate(s.due_date)}</td><td>${fmtMoney(due)}</td><td>${fmtMoney(paid)}</td><td>${archived?'<span style="color:var(--text-secondary)">Moved to new schedule</span>':`<strong style="color:${remColor}">${fmtMoney(remaining)}</strong>`}</td><td>${statusBadge(displayStatus)}</td></tr>`;
       }).join('')}
       </tbody></table></div>
     </div>
@@ -4929,14 +4906,13 @@ async function confirmMpesaPayment(queueId,billRef,amount,transId){
     if(error)throw error;
 
     const newPaid=Number(loan.total_paid)+mpAmountApplied;
-    const newBalance=Number(loan.outstanding_balance)-mpAmountApplied;
     // Cascade into schedules
     let mpesaRem=mpAmountApplied;
     const mpesaUpdates=[];
     for(const s of (mpesaScheds||[])){
       if(mpesaRem<=0)break;
       const due=Number(s.total_due||0);const ap=Number(s.total_paid||0);const owed=Math.max(0,due-ap);if(owed<=0)continue;
-      const apply=Math.min(mpesaRem,owed);const nTotal=ap+apply;const ss=nTotal>=due?'paid':'partial';
+      const apply=Math.min(mpesaRem,owed);const nTotal=ap+apply;const ss=nTotal>=due?'paid':s.due_date<today()||loan.maturity_date<=today()?'overdue':'partial';
       mpesaUpdates.push(sb('loan_schedules').update({total_paid:nTotal,status:ss,paid_at:ss==='paid'?new Date().toISOString():null}).eq('id',s.id));
       mpesaRem-=apply;
     }
@@ -4953,8 +4929,12 @@ async function confirmMpesaPayment(queueId,billRef,amount,transId){
 
     const mpNewPaid    = Number(mpLoanRef.total_paid||0) + mpAmountApplied;
     const mpNewBalance = Math.max(0, Number(mpLoanRef.outstanding_balance) - mpAmountApplied);
+    const {data:mpSchedules,error:mpScheduleError}=await sb('loan_schedules').select('due_date,status,total_due,total_paid').eq('loan_id',loan.id);
+    if(mpScheduleError)throw mpScheduleError;
+    const mpAging=loanAging({...mpLoanRef,outstanding_balance:mpNewBalance},mpSchedules,today());
     await sb('loans').update({
       total_paid: mpNewPaid,
+      arrears_amount:mpAging.arrears_amount,overdue_days:mpAging.overdue_days,
       outstanding_balance: mpNewBalance,
       status: mpNewBalance <= 0 ? 'completed' : mpLoanRef.status
     }).eq('id', loan.id);
@@ -5204,7 +5184,7 @@ async function savePayment(){
       if(owed<=0)continue;
       const apply=Math.min(remaining,owed);
       const newTotal=alreadyPaid+apply;
-      const schedStatus=newTotal>=due?'paid':'partial';
+      const schedStatus=newTotal>=due?'paid':s.due_date<today()||loan.maturity_date<=today()?'overdue':'partial';
       schedUpdates.push(sb('loan_schedules').update({
         total_paid:newTotal,
         status:schedStatus,
@@ -5239,24 +5219,9 @@ async function savePayment(){
       .select('due_date,total_due,total_paid,status,installment_no')
       .eq('loan_id',loanId)
       .order('due_date',{ascending:true});
-    let newArrears=0,newOverdueDays=0;
-    if(freshScheds&&freshScheds.length){
-      // Past-due rows where there is still an unpaid balance
-      const pastDueUnpaid=freshScheds.filter(s=>{
-        const isDue=s.due_date<todayStr2;
-        const unpaid=Number(s.total_due||0)-Number(s.total_paid||0);
-        return isDue && unpaid>0.01 && isCollectibleSchedule(s);
-      });
-      if(pastDueUnpaid.length){
-        pastDueUnpaid.sort((a,b)=>a.due_date.localeCompare(b.due_date));
-        const oldestDue=new Date(pastDueUnpaid[0].due_date);oldestDue.setHours(0,0,0,0);
-        const nowD=new Date();nowD.setHours(0,0,0,0);
-        newOverdueDays=Math.max(0,Math.floor((nowD-oldestDue)/(1000*60*60*24)));
-        newArrears=pastDueUnpaid.reduce((s,s2)=>s+(Number(s2.total_due||0)-Number(s2.total_paid||0)),0);
-      }
-    }
     const newPaid=Number(loanRef.total_paid)+amountApplied;
     const newBalance=Math.max(0,Number(loanRef.outstanding_balance)-amountApplied);
+    const {arrears_amount:newArrears,overdue_days:newOverdueDays}=loanAging({...loanRef,outstanding_balance:newBalance},freshScheds||[],todayStr2);
     await sb('loans').update({
       total_paid:newPaid,
       outstanding_balance:newBalance,
@@ -5297,14 +5262,13 @@ async function savePayment(){
       const dp=document.getElementById('dueDatePicker');
       loadDueByDate(dp?dp.value:today());
     }
-    // Refresh current section + always refresh dashboard in background
+    // The dashboard shares this container. Rendering it here would overwrite
+    // the freshly updated arrears report after a partial payment.
     if(currentSection==='repayments')renderRepayments();
     else if(currentSection==='loans')renderLoans();
     else if(currentSection==='inactive_clients')renderInactiveClients();
     else if(currentSection==='dashboard')renderDashboard();
     else if(currentSection==='overdue')renderOverdue();
-    // Always refresh dashboard data in background so KPIs are current
-    if(currentSection!=='dashboard') renderDashboard();
   }catch(e){
     if(btn){ btn.disabled=false; btn.textContent='Confirm Payment'; }
     toast(e.message,'error');
@@ -5365,11 +5329,11 @@ function exportRepaymentsExcel(){
 // ═══ ARREARS REPORT (formerly Overdue) ═══
 async function renderOverdue(opts){
   // opts can be: undefined, a minDays number (legacy), or {asOfDate, minDays}
-  let asOfDate, minDays=1;
+  let asOfDate, minDays=0;
   if(opts && typeof opts==='object'){
     asOfDate=opts.asOfDate;
-    const parsedMinDays=parseInt(opts.minDays??1,10);
-    minDays=Number.isFinite(parsedMinDays)?parsedMinDays:1;
+    const parsedMinDays=parseInt(opts.minDays??0,10);
+    minDays=Number.isFinite(parsedMinDays)?parsedMinDays:0;
   }else if(opts!==undefined){
     const parsedMinDays=parseInt(opts,10);
     minDays=Number.isFinite(parsedMinDays)?parsedMinDays:1;
@@ -5383,14 +5347,12 @@ async function renderOverdue(opts){
     const isOfficerOnly = hasRole('loan_officer') && !hasRole('admin','branch_manager');
 
     // Fetch active loans — officers see only their own, admins see all
-    let loansQuery = sb('loans').select('*,loan_clients(full_name,phone,id_number,address),loan_applications(loan_products(name))')
-      .eq('business_id',currentUser.business_id).eq('status','active').order('overdue_days',{ascending:false});
-    if(isOfficerOnly) loansQuery = loansQuery.eq('loan_officer_id', currentUser.id);
-
-    const [{data:loans},{data:staffList}]=await Promise.all([
-      loansQuery,
+    const [allLoans,allScheds,{data:staffList}]=await Promise.all([
+      fetchAllBusinessRows('loans','*,loan_clients(full_name,phone,id_number,address),loan_applications(loan_products(name))'),
+      fetchAgingSchedules(),
       sb('loan_staff').select('id,name').eq('business_id',currentUser.business_id)
     ]);
+    const loans=allLoans.filter(l=>l.status==='active'&&(!isOfficerOnly||l.loan_officer_id===currentUser.id));
 
     // Populate global staff map so buildDueTodayTable / buildDuesTable can also use it
     window._staffMap = {};
@@ -5404,77 +5366,9 @@ async function renderOverdue(opts){
     cachedData = cachedData || {};
     cachedData.loans = loans || [];
 
-    const loanIds=(loans||[]).map(l=>l.id);
-    let allScheds=[];
-    if(loanIds.length){
-      const{data:scheds}=await sb('loan_schedules')
-        .select('*').in('loan_id',loanIds)
-        .lte('due_date',asOfDate)
-        .order('due_date',{ascending:true});
-      allScheds=scheds||[];
-    }
-
-    // Build per-loan arrears based on asOfDate
-    const loanMap={};
-    (loans||[]).forEach(l=>{ loanMap[l.id]=l; });
-
-    // Dues/Forecast retains installments due on the selected date.
-    const missed=allScheds.filter(s=>{
-      const unpaid=Number(s.total_due||0)-Number(s.total_paid||0);
-      return s.due_date<asOfDate && unpaid>0.01 && ['pending','partial','overdue'].includes(s.status);
-    });
-
-    // Group by loan to compute per-loan overdue_days & arrears
-    const loanArrears={};
-    missed.forEach(s=>{
-      const unpaid=Number(s.total_due||0)-Number(s.total_paid||0);
-      const split=scheduleOverdueSplit(s);
-      if(!loanArrears[s.loan_id]){ loanArrears[s.loan_id]={oldest:s.due_date,arrears:0,principal:0,interest:0,scheds:[]}; }
-      loanArrears[s.loan_id].arrears+=unpaid;
-      loanArrears[s.loan_id].principal+=split.principal;
-      loanArrears[s.loan_id].interest+=split.interest;
-      loanArrears[s.loan_id].scheds.push(s);
-    });
-
-    // Loans that have arrears as of asOfDate
-    let overdueLoans=Object.keys(loanArrears).map(lid=>{
-      const loan=loanMap[lid];
-      if(!loan)return null;
-      const oldest=new Date(loanArrears[lid].oldest);
-      const asOf=new Date(asOfDate);
-      const daysOld=Math.floor((asOf-oldest)/(1000*60*60*24));
-      return {
-        ...loan,
-        _asof_days:daysOld,
-        _asof_arrears:Number(loanArrears[lid].arrears.toFixed(2)),
-        _asof_arrears_split:{
-          principal:Number(loanArrears[lid].principal.toFixed(2)),
-          interest:Number(loanArrears[lid].interest.toFixed(2))
-        },
-        _scheds:loanArrears[lid].scheds
-      };
-    }).filter(Boolean);
-
-    // Retain the previous fallback for older/imported loans without schedules.
-    const scheduleCapturedIds=new Set(overdueLoans.map(l=>l.id));
-    const loansWithSchedules=new Set(allScheds.map(s=>s.loan_id));
-    const fallbackLoans=(loans||[]).filter(l=>
-      l.status==='active' &&
-      !scheduleCapturedIds.has(l.id) &&
-      !loansWithSchedules.has(l.id) &&
-      (Number(l.arrears_amount||0)>0 || Number(l.overdue_days||0)>0)
-    ).map(l=>({
-      ...l,
-      _asof_days:Number(l.overdue_days||0),
-      _asof_arrears:Number(l.arrears_amount||0),
-      _asof_arrears_split:splitLoanBalanceAmount(l,Number(l.arrears_amount||0)),
-      _scheds:[]
-    }));
-    overdueLoans=overdueLoans.concat(fallbackLoans);
-
-    // ── Fallback: include any active loan with arrears_amount > 0 or overdue_days > 0
-    // that was not already captured by the schedule-based logic above
-    // ────────────────────────────────────────────────────────────────────────
+    const asOfLoans=ageLoans(loans||[],allScheds,asOfDate);
+    const loanMap=Object.fromEntries(asOfLoans.map(l=>[l.id,l]));
+    let overdueLoans=asOfLoans.filter(l=>l.arrears_amount>0);
 
     // Apply minDays filter
     if(minDays>0) overdueLoans=overdueLoans.filter(l=>l._asof_days>=minDays);
@@ -5522,10 +5416,8 @@ async function renderOverdue(opts){
     }).filter(Boolean).sort(function(a,b){return b.daysOld-a.daysOld;});
 
     // Store for download
-    // Also fetch dues for the selected date for the dues-by-date section
-    const{data:dueScheds}=await sb('loan_schedules')
-      .select('*').eq('business_id',currentUser.business_id).eq('due_date',asOfDate);
-    const dueRows=(dueScheds||[]).filter(isCurrentSchedule).map(s=>{
+    // Dues and arrears use the same snapshot, before any age filter.
+    const dueRows=collectDues(asOfLoans,allScheds,asOfDate).map(s=>{
       const loan=loanMap[s.loan_id];
       if(!loan)return null;
       const remaining=Math.max(0,Number(s.total_due||0)-Number(s.total_paid||0));
@@ -5653,7 +5545,7 @@ async function renderOverdue(opts){
           '<div style="display:flex;align-items:center;gap:6px">' +
             '<span style="font-size:12px;color:var(--text-secondary);white-space:nowrap">Minimum arrears age:</span>' +
             '<select id="arrearsMinDays" class="select" style="width:auto;padding:4px 8px;font-size:12px" onchange="renderOverdue({asOfDate:document.querySelector(\'input[type=date]\')?.value||\''+asOfDate+'\',minDays:this.value})">' +
-              '<option value="0" '+(minDays===0?'selected':'')+'>All past-due loans</option>' +
+              '<option value="0" '+(minDays===0?'selected':'')+'>All arrears, including maturity today</option>' +
               '<option value="1" '+(minDays===1?'selected':'')+'>1+ days</option>' +
               '<option value="7" '+(minDays===7?'selected':'')+'>7+ days</option>' +
               '<option value="14" '+(minDays===14?'selected':'')+'>14+ days</option>' +
@@ -5759,20 +5651,14 @@ async function loadArrearsDues(startDate, endDate){
   const activeLoanMap={};
   (cachedData.loans||[]).filter(l=>l.status==='active').forEach(l=>{activeLoanMap[l.id]=l;});
 
-  const loanIds=Object.keys(activeLoanMap);
-  let scheds=[];
-  if(loanIds.length){
-    const{data}=await sb('loan_schedules')
-      .select('*').in('loan_id',loanIds).gte('due_date',startDate).lte('due_date',endDate);
-    scheds=data||[];
-  }
-
-  const dueRows=((scheds||[]).filter(isCurrentSchedule).map(s=>{
+  const schedules=await fetchAgingSchedules();
+  if(window._overdueSnapshot!==snap)return;
+  const dueRows=collectDues(Object.values(activeLoanMap),schedules,startDate,endDate).map(s=>{
     const loan=activeLoanMap[s.loan_id];
     if(!loan)return null; // skip completed/non-active loans
     const remaining=Math.max(0,Number(s.total_due||0)-Number(s.total_paid||0));
     return{loan,s,remaining,paid:Number(s.total_paid||0)};
-  })).filter(Boolean).sort((a,b)=>b.remaining-a.remaining);
+  }).filter(Boolean).sort((a,b)=>b.remaining-a.remaining);
 
   // Update snapshot with new dues
   snap.dueRows=dueRows;
@@ -5959,11 +5845,13 @@ async function renderReports(){
 async function loadReportData(id){
   const biz=currentUser.business_id;
   if(id==='clients_report'){
-    const[{data:clients},{data:loans},{data:staff}]=await Promise.all([
+    const[{data:clients},rawLoans,{data:staff},schedules]=await Promise.all([
       sb('loan_clients').select('*').eq('business_id',biz).order('created_at',{ascending:false}),
-      sb('loans').select('id,client_id,loan_no,status,principal_amount,outstanding_balance,disbursement_date,overdue_days,arrears_amount,loan_officer_id').eq('business_id',biz),
-      sb('loan_staff').select('id,name').eq('business_id',biz)
+      fetchAllBusinessRows('loans','id,client_id,loan_no,status,principal_amount,outstanding_balance,disbursement_date,maturity_date,overdue_days,arrears_amount,loan_officer_id'),
+      sb('loan_staff').select('id,name').eq('business_id',biz),
+      fetchAgingSchedules()
     ]);
+    const loans=ageLoans(rawLoans,schedules,today());
     const staffMap={};(staff||[]).forEach(s=>{staffMap[s.id]=s.name;});
     const loansByClient={};
     (loans||[]).forEach(l=>{if(!loansByClient[l.client_id])loansByClient[l.client_id]=[];loansByClient[l.client_id].push(l);});
@@ -6021,14 +5909,15 @@ async function loadReportData(id){
     const tomorrowStr=localISODate(tomorrowDate);
     const[{data:reps},{data:scheds},{data:staffList}]=await Promise.all([
       sb('loan_repayments').select('*,loans(loan_no,loan_officer_id,loan_clients(full_name,id_number,phone))').eq('business_id',biz).gte('payment_date',todayStr+'T00:00:00+03:00').lt('payment_date',tomorrowStr+'T00:00:00+03:00'),
-      sb('loan_schedules').select('*,loans(loan_officer_id)').eq('business_id',biz).eq('due_date',todayStr),
+      fetchAgingSchedules().then(data=>({data})),
       sb('loan_staff').select('id,name').eq('business_id',biz)
     ]);
     const staffMap={};(staffList||[]).forEach(s=>{staffMap[s.id]=s.name;});
     const isOnlyOfficerDly = hasRole('loan_officer') && !hasRole('admin','branch_manager');
     const filteredRepsDly = isOnlyOfficerDly ? (reps||[]).filter(r=>r.loans?.loan_officer_id===currentUser.id) : (reps||[]);
     const collected=filteredRepsDly.reduce((s,r)=>s+Number(r.amount||0),0);
-    const dueSchedules=(scheds||[]).filter(isCurrentSchedule).filter(s=>!isOnlyOfficerDly||s.loans?.loan_officer_id===currentUser.id);
+    const dailyLoans=await fetchAllBusinessRows('loans','id,client_id,loan_officer_id,status,maturity_date,outstanding_balance,arrears_amount,overdue_days');
+    const dueSchedules=collectDues(dailyLoans.filter(l=>!isOnlyOfficerDly||l.loan_officer_id===currentUser.id),scheds,todayStr);
     const due=dueSchedules.reduce((s,s2)=>s+Number(s2.total_due||0),0);
     const schedulePaid=dueSchedules.reduce((s,s2)=>s+Math.min(Number(s2.total_due||0),Number(s2.total_paid||0)),0);
     const paidAgainstDue=Math.min(schedulePaid,due);
@@ -6088,13 +5977,13 @@ async function loadReportData(id){
     ],rows:filteredRepsPerf.map(r=>({'Receipt':r.receipt_no,'Client':r.loans?.loan_clients?.full_name||'-','ID Number':r.loans?.loan_clients?.id_number||'-','Phone':r.loans?.loan_clients?.phone||'-','Loan #':r.loans?.loan_no||'-','Amount (KES)':Number(r.amount||0),'Method':r.payment_method,'Reference':r.payment_reference||'-','Date':r.payment_date,'Loan Officer':r.loans?.loan_officer_id?staffMap[r.loans.loan_officer_id]||'-':'-'})),cols:['Receipt','Client','ID Number','Phone','Loan #','Amount (KES)','Method','Reference','Date','Loan Officer']};
   }
   if(id==='portfolio'){
-    const[{data:loans},{data:staff}]=await Promise.all([
-      sb('loans').select('*,loan_clients(full_name,phone,id_number,address),loan_staff(name)').eq('business_id',biz).order('created_at',{ascending:false}),
+    const[loans,{data:staff}]=await Promise.all([
+      fetchAllBusinessRows('loans','*,loan_clients(full_name,phone,id_number,address),loan_staff(name)'),
       sb('loan_staff').select('id,name').eq('business_id',biz)
     ]);
     const staffMap={};(staff||[]).forEach(s=>{staffMap[s.id]=s.name;});
     const isOnlyOfficerPort = hasRole('loan_officer') && !hasRole('admin','branch_manager');
-    const filteredLoansPort = isOnlyOfficerPort ? (loans||[]).filter(l=>l.loan_officer_id===currentUser.id) : (loans||[]);
+    const filteredLoansPort=ageLoans(isOnlyOfficerPort?(loans||[]).filter(l=>l.loan_officer_id===currentUser.id):(loans||[]),await fetchAgingSchedules(),today());
     const active=filteredLoansPort.filter(l=>l.status==='active');
     const totalOutstanding=active.reduce((s,l)=>s+Number(l.outstanding_balance||0),0);
     const totalPayable=filteredLoansPort.reduce((s,l)=>s+Number(l.total_payable||l.principal_amount||0),0);
@@ -6162,37 +6051,18 @@ async function loadReportData(id){
   }
   if(id==='aging'){
     const reportDate=today();
-    const[{data:loans},{data:staff},{data:schedules}]=await Promise.all([
-      sb('loans').select('*,loan_clients(full_name,phone,id_number,address),loan_applications(loan_products(name))').eq('business_id',biz).eq('status','active'),
+    const[loans,{data:staff},{data:schedules}]=await Promise.all([
+      fetchAllBusinessRows('loans','*,loan_clients(full_name,phone,id_number,address),loan_applications(loan_products(name))'),
       sb('loan_staff').select('id,name').eq('business_id',biz),
-      sb('loan_schedules').select('loan_id,due_date,principal_due,principal_paid,interest_due,interest_paid,total_due,total_paid,status').eq('business_id',biz).lt('due_date',reportDate).limit(100000)
+      fetchAgingSchedules().then(data=>({data}))
     ]);
     const staffMap={};(staff||[]).forEach(s=>{staffMap[s.id]=s.name;});
     const isOnlyOfficerAge = hasRole('loan_officer') && !hasRole('admin','branch_manager');
     const filteredLoansAge = isOnlyOfficerAge ? (loans||[]).filter(l=>l.loan_officer_id===currentUser.id) : (loans||[]);
-    const loanMap=new Map(filteredLoansAge.map(l=>[l.id,l]));
-    const arrearsByLoan=new Map();
-    let missedInstallments=0;
-    (schedules||[]).forEach(s=>{
-      if(!loanMap.has(s.loan_id)||!isCollectibleSchedule(s))return;
-      const unpaid=Math.max(0,Number(s.total_due||0)-Number(s.total_paid||0));
-      if(unpaid<=0.01)return;
-      const split=scheduleOverdueSplit(s);
-      const current=arrearsByLoan.get(s.loan_id)||{total:0,principal:0,interest:0,oldest:s.due_date,count:0};
-      current.total+=unpaid;
-      current.principal+=split.principal;
-      current.interest+=split.interest;
-      current.oldest=String(s.due_date)<String(current.oldest)?s.due_date:current.oldest;
-      current.count+=1;
-      arrearsByLoan.set(s.loan_id,current);
-      missedInstallments+=1;
-    });
-    const overdue=filteredLoansAge.map(l=>{
-      const arr=arrearsByLoan.get(l.id);
-      if(!arr)return null;
-      const days=Math.max(1,Math.floor((parseLocalDate(reportDate)-parseLocalDate(arr.oldest))/(24*60*60*1000)));
-      return{loan:l,arrears:arr,days};
-    }).filter(Boolean).sort((a,b)=>b.days-a.days);
+    const overdue=ageLoans(filteredLoansAge,schedules,reportDate).filter(l=>l.arrears_amount>0)
+      .map(loan=>({loan,days:loan.overdue_days,arrears:{total:loan.arrears_amount,...loan._asof_arrears_split,count:loan._scheds.length}}))
+      .sort((a,b)=>b.days-a.days);
+    const missedInstallments=overdue.reduce((sum,item)=>sum+item.arrears.count,0);
     const totalArrears=overdue.reduce((sum,item)=>sum+item.arrears.total,0);
     return{title:'Arrears Report',summary:[
       {label:'Report Date',value:reportDate},
@@ -6255,11 +6125,12 @@ async function loadReportData(id){
     ],rows,cols:['Source','Receipt','Client','ID Number','Phone','Loan #','Date','Interest (KES)','Penalty (KES)','Total (KES)']};
   }
   if(id==='portfolio_summary'){
-    const[{data:loans},{data:clients}]=await Promise.all([
-      sb('loans').select('*,loan_clients(full_name,id_number,phone)').eq('business_id',biz).eq('status','active'),
+    const[rawLoans,{data:clients}]=await Promise.all([
+      fetchAllBusinessRows('loans','*,loan_clients(full_name,id_number,phone)'),
       sb('loan_clients').select('*').eq('business_id',biz)
     ]);
-    const withArrears=(loans||[]).filter(l=>Number(l.arrears_amount||0)>0);
+    const loans=ageLoans(rawLoans.filter(l=>l.status==='active'&&(!hasRole('loan_officer')||hasRole('admin','branch_manager')||l.loan_officer_id===currentUser.id)),await fetchAgingSchedules(),today());
+    const withArrears=loans.filter(l=>l.arrears_amount>0);
     const totalPrincipal=(loans||[]).reduce((s,l)=>s+Number(l.principal_amount||0),0);
     const totalInterest=(loans||[]).reduce((s,l)=>s+Number(l.total_interest||0),0);
     const totalPayable=(loans||[]).reduce((s,l)=>s+Number(l.total_payable||l.principal_amount||0),0);
@@ -6366,13 +6237,13 @@ async function renderOfficerDashboard(){
     if(!selOfficer){main.innerHTML='<div class="empty-state"><p>No officer data found.</p></div>';return;}
 
     // Fetch all data for this officer
-    const[loansR,repsR,schedsR,clientsR]=await Promise.all([
-      sb('loans').select('*,loan_clients(full_name,phone)').eq('business_id',currentUser.business_id).eq('loan_officer_id',selOfficerId),
+    const[officerLoans,repsR,schedsR,clientsR]=await Promise.all([
+      fetchAllBusinessRows('loans','*,loan_clients(full_name,phone)'),
       sb('loan_repayments').select('*').eq('business_id',currentUser.business_id),
-      sb('loan_schedules').select('*').eq('business_id',currentUser.business_id),
+      fetchAgingSchedules().then(data=>({data})),
       sb('loan_clients').select('id,full_name,created_at').eq('business_id',currentUser.business_id)
     ]);
-    const oLoans=loansR.data||[];
+    const oLoans=officerLoans.filter(l=>l.loan_officer_id===selOfficerId);
     const allReps=repsR.data||[];
     // Paid schedules remain part of the expected dues for their due date.
     const allScheds=(schedsR.data||[]).filter(isCurrentSchedule);
@@ -6415,8 +6286,7 @@ async function renderOfficerDashboard(){
       .reduce((s,l)=>s+Number(l.principal_amount||0),0);
 
     // Daily collection rate — dues today vs paid today for this officer's loans
-    const activeOfficerLoanIds=new Set(oActive.map(l=>l.id));
-    const todayDueScheds=oScheds.filter(s=>s.due_date===todayStr&&activeOfficerLoanIds.has(s.loan_id));
+    const todayDueScheds=collectDues(oActive,oScheds,todayStr);
     const dailyDue=todayDueScheds.reduce((s,sc)=>s+Number(sc.total_due||0),0);
     const schedDailyPaid=todayDueScheds.reduce((s,sc)=>s+Number(sc.total_paid||0),0);
     const totalCollectedToday=oReps.filter(r=>(r.payment_date||'').slice(0,10)===todayStr)
@@ -6581,7 +6451,7 @@ async function renderOfficerDashboard(){
                 <td>${fmtMoney(l.principal_amount)}</td>
                 <td style="color:var(--accent-yellow)">${fmtMoney(l.outstanding_balance)}</td>
                 <td style="color:${Number(l.arrears_amount)>0?'var(--accent-red)':'var(--text-secondary)'}"><strong>${fmtMoney(l.arrears_amount)}</strong></td>
-                <td>${statusBadge(l.status)}${l.overdue_days>0?` <span class="badge badge-red">${l.overdue_days}d</span>`:''}</td>
+                <td>${statusBadge(l.status)}${l.arrears_amount>0?` <span class="badge badge-red">${l.overdue_days?l.overdue_days+'d':'In arrears'}</span>`:''}</td>
               </tr>`).join('')||'<tr><td colspan="7" style="text-align:center;color:var(--text-secondary)">No active loans</td></tr>'}
           </tbody>
         </table>
@@ -6601,6 +6471,7 @@ async function fetchAllBusinessRows(table,selectClause){
       .select(selectClause)
       .eq('business_id',currentUser.business_id)
       .order('created_at',{ascending:true})
+      .order('id',{ascending:true})
       .range(from,from+pageSize-1);
     if(error)throw error;
     rows.push(...(data||[]));
@@ -8021,7 +7892,7 @@ async function confirmSuspenseMatch(entryId, entryType, amount, ref){
       if(rem<=0)break;
       const due=Number(s.total_due||0),paid=Number(s.total_paid||0),owed=Math.max(0,due-paid);
       if(owed<=0)continue;
-      const apply=Math.min(rem,owed);const nTotal=Number((paid+apply).toFixed(2));const ss=nTotal>=due?'paid':(s.due_date<todayStr?'overdue':'partial');
+      const apply=Math.min(rem,owed);const nTotal=Number((paid+apply).toFixed(2));const ss=nTotal>=due?'paid':(s.due_date<todayStr||loan.maturity_date<=todayStr?'overdue':'partial');
       upds.push(sb('loan_schedules').update({total_paid:nTotal,status:ss,paid_at:ss==='paid'?paymentDate:null}).eq('id',s.id));
       rem-=apply;
     }
@@ -8037,21 +7908,10 @@ async function confirmSuspenseMatch(entryId, entryType, amount, ref){
       .select('due_date,total_due,total_paid,status,installment_no')
       .eq('loan_id',loanId)
       .order('due_date',{ascending:true});
-    let newArrears=0,newOverdueDays=0;
-    const pastDueUnpaid=(freshScheds||[]).filter(s=>{
-      const unpaid=Number(s.total_due||0)-Number(s.total_paid||0);
-      return s.due_date<todayStr && unpaid>0.01 && isCollectibleSchedule(s);
-    });
-    if(pastDueUnpaid.length){
-      pastDueUnpaid.sort((a,b)=>a.due_date.localeCompare(b.due_date));
-      const oldestDue=new Date(pastDueUnpaid[0].due_date);oldestDue.setHours(0,0,0,0);
-      const nowD=new Date();nowD.setHours(0,0,0,0);
-      newOverdueDays=Math.max(0,Math.floor((nowD-oldestDue)/(1000*60*60*24)));
-      newArrears=pastDueUnpaid.reduce((s,s2)=>s+(Number(s2.total_due||0)-Number(s2.total_paid||0)),0);
-    }
 
     const newPaid=Number(loanRef.total_paid||0)+amountApplied;
     const newBal=Math.max(0,Number(loanRef.outstanding_balance||0)-amountApplied);
+    const {arrears_amount:newArrears,overdue_days:newOverdueDays}=loanAging({...loanRef,outstanding_balance:newBal},freshScheds||[],todayStr);
     await sb('loans').update({
       total_paid:newPaid,
       outstanding_balance:newBal,
@@ -8156,30 +8016,92 @@ function loanPerformanceArrearsSplit(loan){
   return splitLoanBalanceAmount(loan, loanPerformanceArrearsAmount(loan));
 }
 
-function attachPerformanceArrears(loans, schedules, asOfDate){
-  const byLoan = new Map();
-  (schedules||[]).forEach(s=>{
-    if(!s.loan_id || !s.due_date || s.due_date >= asOfDate || !isCollectibleSchedule(s)) return;
-    const due = Number(s.total_due||0);
-    const paid = Number(s.total_paid||0);
-    const unpaid = Math.max(0, due - paid);
-    if(unpaid <= 0.01) return;
-    const split=scheduleOverdueSplit(s);
-    const current=byLoan.get(s.loan_id)||{total:0,principal:0,interest:0};
-    byLoan.set(s.loan_id,{
-      total:Number((current.total+unpaid).toFixed(2)),
-      principal:Number((current.principal+split.principal).toFixed(2)),
-      interest:Number((current.interest+split.interest).toFixed(2))
-    });
-  });
-  return (loans||[]).map(l=>{
-    const scheduleArrears=byLoan.get(l.id)||{total:0,principal:0,interest:0};
-    return {
-      ...l,
-      _performance_arrears:scheduleArrears.total,
-      _performance_arrears_split:{principal:scheduleArrears.principal,interest:scheduleArrears.interest}
-    };
-  });
+// A missed installment is overdue the next day. At maturity the entire
+// remaining balance is in arrears, even if a schedule is missing or shifted.
+function loanAging(loan,schedules,asOf){
+  const balance=Math.max(0,Number(loan.outstanding_balance||0));
+  const active=loan.status==='active'&&balance>0;
+  const rollover=schedules.find(s=>s._rolloverDate)?._rolloverDate;
+  const maturity=rollover||loan.maturity_date;
+  const mature=active&&maturity&&maturity<=asOf;
+  let oldest=mature?maturity:'',total=0,principal=0;
+  const missed=[];
+  if(active)for(const s of schedules){
+    if(!isCurrentSchedule(s)||!s.due_date||s.due_date>asOf||(!mature&&s.due_date===asOf))continue;
+    const unpaid=Number(s.total_due||0)-Number(s.total_paid||0);
+    if(unpaid<=0)continue;
+    missed.push(s);
+    total+=unpaid;
+    principal+=scheduleOverdueSplit(s).principal;
+    if(!oldest||s.due_date<oldest)oldest=s.due_date;
+  }
+  if(active&&!mature&&!schedules.some(isCurrentSchedule)&&Number(loan.arrears_amount)>0){
+    total=Number(loan.arrears_amount);
+    principal=splitLoanBalanceAmount(loan,total).principal;
+  }
+  const amount=Number((mature?balance:Math.min(balance,total)).toFixed(2));
+  const days=amount>0?(oldest?Math.max(0,(Date.parse(asOf)-Date.parse(oldest))/86400000):Number(loan.overdue_days||0)):0;
+  const split=amount>0&&total>0&&Math.abs(amount-total)<0.005?principal:splitLoanBalanceAmount(loan,amount).principal;
+  const principalDue=Number(Math.min(amount,Math.max(0,split)).toFixed(2));
+  return {...loan,arrears_amount:amount,overdue_days:days,_asof_days:days,_asof_arrears:amount,
+    _asof_arrears_split:{principal:principalDue,interest:Number((amount-principalDue).toFixed(2))},_scheds:missed};
+}
+
+function ageLoans(loans,schedules,asOf){
+  const byLoan=new Map();
+  for(const s of schedules){
+    if(!byLoan.has(s.loan_id))byLoan.set(s.loan_id,[]);
+    byLoan.get(s.loan_id).push(s);
+  }
+  return loans.map(l=>loanAging(l,byLoan.get(l.id)||[],asOf));
+}
+
+function collectDues(loans,schedules,start,end=start){
+  const active=loans.filter(l=>l.status==='active'&&Number(l.outstanding_balance)>0);
+  const byId=new Map(active.map(l=>[l.id,l]));
+  const currentDay=today();
+  const blocked=new Set(ageLoans(active,schedules,start>currentDay?currentDay:start).filter(l=>l.arrears_amount>0).map(l=>l.client_id||l.id));
+  const eligible=[];
+  // Forecasts retain earlier unpaid commitments but never put an already
+  // delinquent borrower back on the list at a later installment date.
+  for(const s of schedules){
+    const l=byId.get(s.loan_id);
+    if(!l||!isCurrentSchedule(s)||s.due_date<start||s.due_date>end||blocked.has(l.client_id||l.id))continue;
+    if(l.maturity_date&&s.due_date>=l.maturity_date&&s.due_date<=currentDay)continue;
+    eligible.push(s);
+  }
+  return eligible;
+}
+
+// Only the old automatic rollover generated three timestamp-numbered rows
+// exactly 7, 14 and 21 days after its matching penalty. Manual restructures
+// mark the previous rows as restructured and must retain their new dates.
+function markLegacyRollovers(schedules,penalties){
+  const byLoan=new Map();
+  for(const s of schedules){
+    if(!isCurrentSchedule(s)||Number(s.installment_no)<1000000)continue;
+    if(!byLoan.has(s.loan_id))byLoan.set(s.loan_id,[]);
+    byLoan.get(s.loan_id).push(s);
+  }
+  for(const p of penalties){
+    if(!String(p.reason||'').startsWith('Rollover Penalty ('))continue;
+    const rows=byLoan.get(p.loan_id);
+    if(!rows||rows.length!==3)continue;
+    const offsets=rows.map(s=>(Date.parse(s.due_date)-Date.parse(p.date_charged))/86400000).sort((a,b)=>a-b);
+    if(offsets.join(',')==='7,14,21')for(const s of rows)s._rolloverDate=p.date_charged;
+  }
+}
+async function fetchAgingSchedules(){
+  const schedules=await fetchAllBusinessRows('loan_schedules','id,loan_id,installment_no,due_date,total_due,total_paid,principal_due,principal_paid,interest_due,interest_paid,status');
+  if(schedules.some(s=>Number(s.installment_no)>=1000000)){
+    markLegacyRollovers(schedules,await fetchAllBusinessRows('loan_penalties','loan_id,date_charged,reason'));
+  }
+  return schedules;
+}
+
+function attachPerformanceArrears(loans,schedules,asOfDate){
+  return ageLoans(loans,schedules,asOfDate).map(l=>({...l,_performance_arrears:l.arrears_amount,
+    _performance_arrears_split:l._asof_arrears_split}));
 }
 
 function downloadOfficerPerformanceReport(){
@@ -8272,13 +8194,12 @@ async function renderOfficerPerformance(){
       fetchAllBusinessRows('loan_applications','*'),
       // FIX #13: loan_staff column is `name`, not `full_name`
       sb('loan_staff').select('id,name,email,role').eq('business_id',currentUser.business_id),
-      fetchAllBusinessRows('loan_schedules','loan_id,due_date,principal_due,principal_paid,interest_due,interest_paid,total_due,total_paid,status,created_at')
+      fetchAgingSchedules()
     ]);
-    const todayStr=localISODate();
-    const pastSchedules=allSchedules.filter(s=>s.due_date<todayStr);
-    const allLoans=attachPerformanceArrears(allLoansRaw, pastSchedules, todayStr);
+    const todayStr=today();
+    const allLoans=attachPerformanceArrears(allLoansRaw,allSchedules,todayStr);
     const allStaff=staffR.data||[];
-    const todaySchedules=allSchedules.filter(s=>s.due_date===todayStr&&isCurrentSchedule(s));
+    const todaySchedules=collectDues(allLoans,allSchedules,todayStr);
 
     // Filter to staff who have the loan_officer role ONLY.
     // Admins/branch managers should not appear in officer performance —
@@ -9359,126 +9280,11 @@ async function renderAuditLog(page=1){
   }catch(e){toast(e.message,'error')}
 }
 
-// ═══ ROLLOVER PENALTY (ONE-TIME PER LOAN) ═══
-// Policy: a loan can be "rolled over" at most ONCE in its lifetime. The first
-// time a loan goes past maturity + grace period, a one-time rollover penalty
-// is charged and the balance is restructured into a fresh 3-week schedule.
-// After that single rollover, if the client falls behind again, the system
-// must NOT roll over a second time — instead the entire outstanding balance
-// simply becomes arrears (no new schedules, no second penalty).
-async function applyRolloverPenalties(){
-  if(!currentUser?.business_id) return;
-  try{
-    const settings = await loadSettings();
-    const penaltyRate = (Number(settings.default_late_penalty_pct) || 5) / 100;
-    const penaltyPct = Number(settings.default_late_penalty_pct) || 5;
-
-    const todayDate=new Date();todayDate.setHours(0,0,0,0);
-    const todayStr = localISODate(todayDate);
-
-    // Special marker reason — presence of ANY penalty with this prefix on a
-    // loan means it has already been rolled over once and must never be
-    // rolled over again.
-    const ROLLOVER_MARKER_PREFIX = 'Rollover Penalty (';
-    const penaltyReason = `${ROLLOVER_MARKER_PREFIX}${penaltyPct}%) - ${todayStr}`;
-
-    const{data:activeLoans}=await sb('loans').select('*').eq('business_id', currentUser.business_id).eq('status','active');
-    if(!activeLoans?.length)return;
-
-    const skippedClients = ["Judith Nyaranga", "Beatrice Akeyo", "Fredrick onyango", "Lensa Apiyo", "Irine Odinya", "Trizah Atieno"];
-
-    for(const loan of activeLoans){
-      const clientName = loan.loan_clients?.full_name || "";
-      if(skippedClients.some(name => clientName.toLowerCase().includes(name.toLowerCase()))) continue;
-
-      const maturity=new Date(loan.maturity_date||'2099-01-01');maturity.setHours(0,0,0,0);
-      const pastMaturity=Math.floor((todayDate-maturity)/(1000*60*60*24));
-
-      if(pastMaturity > 2 && Number(loan.outstanding_balance) > 0){
-
-        // ── Has this loan EVER been rolled over before? ──────────────────
-        const{data:priorRollovers}=await sb('loan_penalties')
-          .select('id')
-          .eq('loan_id',loan.id)
-          .ilike('reason', `${ROLLOVER_MARKER_PREFIX}%`)
-          .limit(1);
-        const alreadyRolledOver = !!(priorRollovers && priorRollovers.length);
-
-        if(alreadyRolledOver){
-          // ── ONE-TIME ROLLOVER ALREADY USED ───────────────────────────
-          // Do NOT charge another penalty and do NOT create new schedules.
-          // The entire outstanding balance becomes arrears from here on.
-          const newOverdueDays = Math.max(0, pastMaturity);
-          await sb('loans').update({
-            arrears_amount: Number(loan.outstanding_balance) || 0,
-            overdue_days: newOverdueDays
-          }).eq('id',loan.id);
-          continue;
-        }
-
-        // ── First-ever rollover for this loan ──────────────────────────
-        // Ensure we haven't already processed today (idempotency within the day)
-        const{data:existingToday}=await sb('loan_penalties').select('id').eq('loan_id',loan.id).eq('reason',penaltyReason).limit(1);
-        if(existingToday?.length) continue;
-
-        const penaltyAmt = Number(loan.outstanding_balance) * penaltyRate;
-
-        await sb('loan_penalties').insert({
-          loan_id:loan.id,
-          business_id:currentUser.business_id,
-          penalty_amount:penaltyAmt,
-          reason:penaltyReason,
-          date_charged:todayStr,
-          is_waived:false
-        });
-
-        // Permanently delete old unpaid schedules so we don't double-bill them
-        await sb('loan_schedules')
-          .delete()
-          .eq('loan_id', loan.id)
-          .in('status', ['pending', 'overdue', 'partial']);
-
-        // Update total_payable to keep the accounting math completely balanced
-        const newBalance = Number(loan.outstanding_balance) + penaltyAmt;
-        const newTotalPayable = Number(loan.total_payable || 0) + penaltyAmt;
-        const newWeeklyInstallment = newBalance / 3;
-
-        let newMaturity = new Date();
-        newMaturity.setDate(newMaturity.getDate() + 21);
-
-        await sb('loans').update({
-          outstanding_balance: newBalance,
-          total_payable: newTotalPayable,
-          arrears_amount: 0,
-          overdue_days: 0,
-          maturity_date: localISODate(newMaturity)
-        }).eq('id',loan.id);
-
-        const newSchedules = [];
-        // Use a timestamp-based installment number to ensure they are always unique
-        const baseInstallmentNo = Math.floor(Date.now() / 1000000);
-
-        for(let i=1; i<=3; i++){
-          let due = new Date();
-          due.setDate(due.getDate() + (i*7));
-          newSchedules.push({
-            loan_id: loan.id,
-            business_id: currentUser.business_id,
-            installment_no: baseInstallmentNo + i,
-            due_date: localISODate(due),
-            principal_due: newWeeklyInstallment,
-            interest_due: 0,
-            total_due: newWeeklyInstallment,
-            principal_paid: 0,
-            interest_paid: 0,
-            total_paid: 0,
-            status: 'pending'
-          });
-        }
-        await sb('loan_schedules').insert(newSchedules);
-      }
-    }
-  }catch(e){console.error('Rollover penalty error:',e)}
+// Reading the dashboard must never rewrite contractual loan dates or schedules.
+async function refreshLoanAging(){
+  if(!currentUser?.business_id)return;
+  const {error}=await supabaseClient.rpc('jufinallies_refresh_aging',{p_business_id:currentUser.business_id});
+  if(error&&error.code!=='PGRST202')console.warn('Loan aging refresh:',error.message);
 }
 
 // ═══ EXCEL IMPORT (IMPORT_TEMPLATE) ═══
@@ -10015,10 +9821,7 @@ if('serviceWorker' in navigator && location.protocol.startsWith('http')){
   if(window.lucide)lucide.createIcons({attrs:{'stroke-width':1.8}});
   if(await refreshJufinalliesBrowserCache()) return;
   keepSupabaseAlive();
-  const loggedIn=await checkAuthSession();
-  if(loggedIn){
-    await applyRolloverPenalties();
-  }
+  await checkAuthSession();
 })();
 </script>
 </body>
