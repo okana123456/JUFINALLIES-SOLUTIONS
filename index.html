@@ -366,7 +366,7 @@ tr:hover{background:rgba(37,99,235,.04)}
 
 <script>
 // ═══ SUPABASE INIT ═══
-const APP_VERSION = 'jufinallies-due-day-v3';
+const APP_VERSION = 'jufinallies-due-day-v4';
 const SUPABASE_URL = 'https://iemucoenarynzybowciu.supabase.co';
 const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImllbXVjb2VuYXJ5bnp5Ym93Y2l1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODc4MTgyNTUsImV4cCI6MjEwMzM5NDI1NX0.tMRFRXn9aRROrugZ2RsefipgWeArh3tvlL7CcuaG7kU';
 // Added custom storageKey to prevent GoTrue orphaned lock hanging in the browser.
@@ -4620,10 +4620,9 @@ async function deleteLoanConfirm(id,loanNo){
   if(!hasRole('admin'))return toast('Only admins can delete loans','warning');
   if(!await confirm_(`⚠️ Permanently delete loan ${loanNo}? This will also delete all its schedules, repayments and penalties. This cannot be undone.`))return;
   try{
-    await sb('loan_penalties').delete().eq('loan_id',id);
-    await sb('loan_schedules').delete().eq('loan_id',id);
-    await sb('loan_repayments').delete().eq('loan_id',id);
-    await sb('loans').delete().eq('id',id);
+    // Delete the parent once so related records are removed atomically by the foreign keys.
+    const {data:deleted,error}=await sb('loans').delete().eq('id',id).select('id').single();
+    if(error||!deleted)throw error||new Error('Loan was not deleted');
     await audit('loan_deleted','loans',id,null,{loan_no:loanNo});
     toast(`Loan ${loanNo} deleted`,'success');
     closeModal();
@@ -9039,7 +9038,7 @@ async function renderSettings(){
         <div class="form-group"><label>Default Disbursement Method</label><select class="select" id="setDisbMethod"><option value="cash" ${settings.disbursement_method==='cash'?'selected':''}>Cash (Manual)</option><option value="mpesa" ${(!settings.disbursement_method||settings.disbursement_method==='mpesa')?'selected':''}>M-Pesa</option><option value="bank_transfer" ${settings.disbursement_method==='bank_transfer'?'selected':''}>Bank Transfer</option></select></div>
         <div style="background:rgba(239,68,68,0.07);border:1px solid rgba(239,68,68,0.2);border-radius:8px;padding:12px;margin-top:8px">
           <strong style="font-size:13px;color:var(--accent-red)">Rollover Penalty Policy</strong>
-          <p style="font-size:12px;color:var(--text-secondary);margin-top:4px">After loan maturity date, a <strong>2-day grace period</strong> applies. Thereafter, a <strong>15% rollover penalty</strong> is charged on the outstanding balance. This is calculated automatically each day the system is accessed.</p>
+          <p style="font-size:12px;color:var(--text-secondary);margin-top:4px">Unpaid installments enter arrears the day after their due date. The system does not automatically extend the loan or add a rollover penalty.</p>
         </div>
       </div>
       <div class="card" style="max-width:700px;margin-bottom:16px">
