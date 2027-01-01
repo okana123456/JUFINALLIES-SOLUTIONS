@@ -366,7 +366,7 @@ tr:hover{background:rgba(37,99,235,.04)}
 
 <script>
 // ═══ SUPABASE INIT ═══
-const APP_VERSION = 'jufinallies-maturity-arrears-v2';
+const APP_VERSION = 'jufinallies-due-day-v3';
 const SUPABASE_URL = 'https://iemucoenarynzybowciu.supabase.co';
 const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImllbXVjb2VuYXJ5bnp5Ym93Y2l1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODc4MTgyNTUsImV4cCI6MjEwMzM5NDI1NX0.tMRFRXn9aRROrugZ2RsefipgWeArh3tvlL7CcuaG7kU';
 // Added custom storageKey to prevent GoTrue orphaned lock hanging in the browser.
@@ -2130,7 +2130,7 @@ if(lbl) lbl.textContent = isToday ? `— Today, ${fmtLongDate(dateStr)}` : isFut
 
   // Update client table
   const tbl = document.getElementById('dueClientTable');
-  if(tbl) tbl.innerHTML = buildDueTodayTable(scheds2, allLoans, allReps, dateStr);
+  if(tbl) tbl.innerHTML = buildDueTodayTable(scheds2, ageLoans(allLoans,schedules,dateStr), allReps, dateStr);
 }
 
 async function renderDashboard(){
@@ -4270,7 +4270,7 @@ function renderLoanRows(loans){
       <td><span class="badge badge-gray" style="text-transform:capitalize">${window._staffMap?.[l.loan_officer_id]||'Unassigned'}</span></td>
       <td>${l.loan_type==='repeat_loan'?'<span class="badge badge-purple">Repeat</span>':'<span class="badge badge-blue">New</span>'}</td>
       <td>${fmtMoney(l.principal_amount)}</td><td>${fmtMoney(l.outstanding_balance)}</td>
-      <td>${fmtMoney(l.weekly_installment)}</td><td>${l.arrears_amount>0?`<span class="badge badge-red">${l.overdue_days?l.overdue_days+'d':'Matured today'}</span>`:'-'}</td>
+      <td>${fmtMoney(l.weekly_installment)}</td><td>${l.arrears_amount>0?`<span class="badge badge-red">${l.overdue_days?l.overdue_days+'d':'In arrears'}</span>`:'-'}</td>
       <td>${statusBadge(l.status)}</td>
       <td><div class="row-action-menu" id="${menuId}">
           <button class="row-action-toggle" type="button" aria-label="Loan actions" onclick="toggleRowActionMenu('${menuId}',event)">...</button>
@@ -4329,7 +4329,7 @@ async function viewLoan(id){
   const canPay = hasRole('admin','branch_manager','cashier');
   openModal(`
     <h2>Loan ${loan.loan_no}</h2>
-    <div style="display:flex;gap:8px;margin-bottom:8px">${statusBadge(loan.status)} ${loan.arrears_amount>0?`<span class="badge badge-red">Arrears: ${fmtMoney(loan.arrears_amount)} · ${loan.overdue_days?loan.overdue_days+' days overdue':'Matured today'}</span>`:''}</div>
+    <div style="display:flex;gap:8px;margin-bottom:8px">${statusBadge(loan.status)} ${loan.arrears_amount>0?`<span class="badge badge-red">Arrears: ${fmtMoney(loan.arrears_amount)} · ${loan.overdue_days?loan.overdue_days+' days overdue':'In arrears'}</span>`:''}</div>
     <div style="font-size:13px;margin-bottom:12px;color:var(--text-secondary)">👤 <strong style="color:var(--text)">${loan.loan_clients?.full_name||'-'}</strong> &nbsp; ID: ${loan.loan_clients?.id_number||'-'} &nbsp; Phone: ${loan.loan_clients?.phone||'-'}</div>
     <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;font-size:13px;margin-bottom:16px">
       <div><strong>Principal:</strong> ${fmtMoney(loan.principal_amount)}</div>
@@ -4912,7 +4912,7 @@ async function confirmMpesaPayment(queueId,billRef,amount,transId){
     for(const s of (mpesaScheds||[])){
       if(mpesaRem<=0)break;
       const due=Number(s.total_due||0);const ap=Number(s.total_paid||0);const owed=Math.max(0,due-ap);if(owed<=0)continue;
-      const apply=Math.min(mpesaRem,owed);const nTotal=ap+apply;const ss=nTotal>=due?'paid':s.due_date<today()||loan.maturity_date<=today()?'overdue':'partial';
+      const apply=Math.min(mpesaRem,owed);const nTotal=ap+apply;const ss=nTotal>=due?'paid':s.due_date<today()||loan.maturity_date&&loan.maturity_date<today()?'overdue':'partial';
       mpesaUpdates.push(sb('loan_schedules').update({total_paid:nTotal,status:ss,paid_at:ss==='paid'?new Date().toISOString():null}).eq('id',s.id));
       mpesaRem-=apply;
     }
@@ -5184,7 +5184,7 @@ async function savePayment(){
       if(owed<=0)continue;
       const apply=Math.min(remaining,owed);
       const newTotal=alreadyPaid+apply;
-      const schedStatus=newTotal>=due?'paid':s.due_date<today()||loan.maturity_date<=today()?'overdue':'partial';
+      const schedStatus=newTotal>=due?'paid':s.due_date<today()||loan.maturity_date&&loan.maturity_date<today()?'overdue':'partial';
       schedUpdates.push(sb('loan_schedules').update({
         total_paid:newTotal,
         status:schedStatus,
@@ -5545,7 +5545,7 @@ async function renderOverdue(opts){
           '<div style="display:flex;align-items:center;gap:6px">' +
             '<span style="font-size:12px;color:var(--text-secondary);white-space:nowrap">Minimum arrears age:</span>' +
             '<select id="arrearsMinDays" class="select" style="width:auto;padding:4px 8px;font-size:12px" onchange="renderOverdue({asOfDate:document.querySelector(\'input[type=date]\')?.value||\''+asOfDate+'\',minDays:this.value})">' +
-              '<option value="0" '+(minDays===0?'selected':'')+'>All arrears, including maturity today</option>' +
+              '<option value="0" '+(minDays===0?'selected':'')+'>All arrears</option>' +
               '<option value="1" '+(minDays===1?'selected':'')+'>1+ days</option>' +
               '<option value="7" '+(minDays===7?'selected':'')+'>7+ days</option>' +
               '<option value="14" '+(minDays===14?'selected':'')+'>14+ days</option>' +
@@ -5648,12 +5648,11 @@ async function loadArrearsDues(startDate, endDate){
   // cachedData.loans is populated by renderOverdue (officer-scoped if applicable),
   // so this map is always available and correctly scoped — even on a
   // forecast/future date and without visiting the dashboard first.
-  const activeLoanMap={};
-  (cachedData.loans||[]).filter(l=>l.status==='active').forEach(l=>{activeLoanMap[l.id]=l;});
-
   const schedules=await fetchAgingSchedules();
   if(window._overdueSnapshot!==snap)return;
-  const dueRows=collectDues(Object.values(activeLoanMap),schedules,startDate,endDate).map(s=>{
+  const activeLoans=(cachedData.loans||[]).filter(l=>l.status==='active');
+  const activeLoanMap=Object.fromEntries(ageLoans(activeLoans,schedules,startDate).map(l=>[l.id,l]));
+  const dueRows=collectDues(activeLoans,schedules,startDate,endDate).map(s=>{
     const loan=activeLoanMap[s.loan_id];
     if(!loan)return null; // skip completed/non-active loans
     const remaining=Math.max(0,Number(s.total_due||0)-Number(s.total_paid||0));
@@ -7892,7 +7891,7 @@ async function confirmSuspenseMatch(entryId, entryType, amount, ref){
       if(rem<=0)break;
       const due=Number(s.total_due||0),paid=Number(s.total_paid||0),owed=Math.max(0,due-paid);
       if(owed<=0)continue;
-      const apply=Math.min(rem,owed);const nTotal=Number((paid+apply).toFixed(2));const ss=nTotal>=due?'paid':(s.due_date<todayStr||loan.maturity_date<=todayStr?'overdue':'partial');
+      const apply=Math.min(rem,owed);const nTotal=Number((paid+apply).toFixed(2));const ss=nTotal>=due?'paid':(s.due_date<todayStr||loan.maturity_date&&loan.maturity_date<todayStr?'overdue':'partial');
       upds.push(sb('loan_schedules').update({total_paid:nTotal,status:ss,paid_at:ss==='paid'?paymentDate:null}).eq('id',s.id));
       rem-=apply;
     }
@@ -8016,18 +8015,18 @@ function loanPerformanceArrearsSplit(loan){
   return splitLoanBalanceAmount(loan, loanPerformanceArrearsAmount(loan));
 }
 
-// A missed installment is overdue the next day. At maturity the entire
+// A missed installment is overdue the next day. After maturity the entire
 // remaining balance is in arrears, even if a schedule is missing or shifted.
 function loanAging(loan,schedules,asOf){
   const balance=Math.max(0,Number(loan.outstanding_balance||0));
   const active=loan.status==='active'&&balance>0;
   const rollover=schedules.find(s=>s._rolloverDate)?._rolloverDate;
   const maturity=rollover||loan.maturity_date;
-  const mature=active&&maturity&&maturity<=asOf;
+  const mature=active&&((rollover&&rollover<=asOf)||(loan.maturity_date&&loan.maturity_date<asOf));
   let oldest=mature?maturity:'',total=0,principal=0;
   const missed=[];
   if(active)for(const s of schedules){
-    if(!isCurrentSchedule(s)||!s.due_date||s.due_date>asOf||(!mature&&s.due_date===asOf))continue;
+    if(!isCurrentSchedule(s)||!s.due_date||s.due_date>=asOf)continue;
     const unpaid=Number(s.total_due||0)-Number(s.total_paid||0);
     if(unpaid<=0)continue;
     missed.push(s);
@@ -8035,7 +8034,8 @@ function loanAging(loan,schedules,asOf){
     principal+=scheduleOverdueSplit(s).principal;
     if(!oldest||s.due_date<oldest)oldest=s.due_date;
   }
-  if(active&&!mature&&!schedules.some(isCurrentSchedule)&&Number(loan.arrears_amount)>0){
+  if(active&&!mature&&!schedules.some(isCurrentSchedule)&&Number(loan.arrears_amount)>0&&
+     !(loan.maturity_date===asOf&&Number(loan.overdue_days||0)===0)){
     total=Number(loan.arrears_amount);
     principal=splitLoanBalanceAmount(loan,total).principal;
   }
@@ -8059,15 +8059,12 @@ function ageLoans(loans,schedules,asOf){
 function collectDues(loans,schedules,start,end=start){
   const active=loans.filter(l=>l.status==='active'&&Number(l.outstanding_balance)>0);
   const byId=new Map(active.map(l=>[l.id,l]));
-  const currentDay=today();
-  const blocked=new Set(ageLoans(active,schedules,start>currentDay?currentDay:start).filter(l=>l.arrears_amount>0).map(l=>l.client_id||l.id));
   const eligible=[];
-  // Forecasts retain earlier unpaid commitments but never put an already
-  // delinquent borrower back on the list at a later installment date.
+  // A new installment is due independently of earlier missed installments.
   for(const s of schedules){
     const l=byId.get(s.loan_id);
-    if(!l||!isCurrentSchedule(s)||s.due_date<start||s.due_date>end||blocked.has(l.client_id||l.id))continue;
-    if(l.maturity_date&&s.due_date>=l.maturity_date&&s.due_date<=currentDay)continue;
+    if(!l||!isCurrentSchedule(s)||!s.due_date||s.due_date<start||s.due_date>end)continue;
+    if(s._rolloverDate||(l.maturity_date&&s.due_date>l.maturity_date))continue;
     eligible.push(s);
   }
   return eligible;
